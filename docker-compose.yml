@@ -12,6 +12,8 @@ services:
       - ENABLE_LLM_JUDGE=${ENABLE_LLM_JUDGE:-false}
       - OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}
       - LLM_MODEL=${LLM_MODEL:-openai/gpt-5.2-codex}
+      - LLM_JUDGE_COUNT=${LLM_JUDGE_COUNT:-1}
+      - GITHUB_TOKEN=${GITHUB_TOKEN:-}
       - DOCKER_TIMEOUT_SECONDS=${DOCKER_TIMEOUT_SECONDS:-300}
       - LOG_LEVEL=${LOG_LEVEL:-info}
     volumes:
