@@ -1,0 +1,26 @@
+# Docker-in-Docker test runner
+# This image is used by the docker-runner service to execute repository tests
+# in an isolated environment.
+#
+# Usage (by the docker-runner service):
+#   docker run --rm -v /var/run/docker.sock:/var/run/docker.sock telemetry-runner
+#
+# This is primarily for reference — the docker-runner service uses the node:20-slim
+# image directly via `docker run` commands. This Dockerfile is here if you want to
+# build a custom runner image with additional tools pre-installed.
+
+FROM node:20-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    git \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# Enable pnpm via corepack (available for cloned repos that use pnpm)
+RUN corepack enable && corepack prepare pnpm@latest --activate
+
+WORKDIR /workspace
+
+# The runner doesn't have a persistent entrypoint — it receives commands
+# via the docker-runner service's shell script injection.
+CMD ["bash"]

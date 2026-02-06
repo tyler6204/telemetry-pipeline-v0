@@ -1,0 +1,30 @@
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "${PORT:-3000}:3000"
+    environment:
+      - PORT=3000
+      - DATABASE_PATH=/app/data/telemetry.db
+      - ENABLE_DOCKER_RUNNER=${ENABLE_DOCKER_RUNNER:-false}
+      - ENABLE_LLM_JUDGE=${ENABLE_LLM_JUDGE:-false}
+      - OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}
+      - LLM_MODEL=${LLM_MODEL:-openai/gpt-5.2-codex}
+      - DOCKER_TIMEOUT_SECONDS=${DOCKER_TIMEOUT_SECONDS:-300}
+      - LOG_LEVEL=${LOG_LEVEL:-info}
+    volumes:
+      - telemetry-data:/app/data
+      # Mount Docker socket for Docker-in-Docker test runner
+      - /var/run/docker.sock:/var/run/docker.sock
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:3000/api/health').then(r => { if (!r.ok) process.exit(1) })"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+volumes:
+  telemetry-data:
