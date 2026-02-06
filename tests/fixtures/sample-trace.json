@@ -1,0 +1,152 @@
+{
+  "trace": {
+    "developer_id": "dev-tyler-y",
+    "repo_url": "https://github.com/acme-eng/event-stream-processor",
+    "pr_number": 284,
+    "issue_ref": "GH-281",
+    "branch": "fix/281-ws-reconnect-race-condition"
+  },
+  "events": [
+    {
+      "type": "reasoning",
+      "timestamp": "2026-02-05T18:02:14.000Z",
+      "data": {
+        "thought": "Issue 281 reports that the WebSocket consumer silently drops messages after a network blip. The user says events are produced (verified via Kafka CLI) but the downstream handler never fires. My hunch is a race condition in the reconnect logic — if a new connection is established before the old one fully tears down, we might be attaching the message handler to a stale socket reference.",
+        "category": "hypothesis"
+      }
+    },
+    {
+      "type": "terminal_command",
+      "timestamp": "2026-02-05T18:04:30.000Z",
+      "data": {
+        "command": "grep -rn 'onReconnect\\|reconnect\\|ws\\.on' src/transport/ --include='*.ts'",
+        "stdout": "src/transport/ws-consumer.ts:47:    this.ws.on('close', () => this.handleReconnect());\nsrc/transport/ws-consumer.ts:63:  private async handleReconnect(): Promise<void> {\nsrc/transport/ws-consumer.ts:71:    this.ws = new WebSocket(this.url);\nsrc/transport/ws-consumer.ts:72:    this.attachHandlers();\nsrc/transport/event-bridge.ts:19:    consumer.onReconnect(() => this.resync());",
+        "stderr": "",
+        "exit_code": 0,
+        "cwd": "/Users/tyler/code/event-stream-processor"
+      }
+    },
+    {
+      "type": "terminal_command",
+      "timestamp": "2026-02-05T18:06:05.000Z",
+      "data": {
+        "command": "npm test -- --grep 'ws-consumer'",
+        "stdout": "FAIL src/transport/__tests__/ws-consumer.test.ts\n  WsConsumer\n    ✓ connects and receives messages (42ms)\n    ✓ buffers messages during backpressure (18ms)\n    ✗ recovers after disconnect (156ms)\n      AssertionError: expected onMessage to have been called 3 times but was called 0 times\n      at Object.<anonymous> (src/transport/__tests__/ws-consumer.test.ts:87:31)\n    ✓ respects max retry attempts (12ms)\n\n  3 passed, 1 failed",
+        "stderr": "",
+        "exit_code": 1,
+        "cwd": "/Users/tyler/code/event-stream-processor"
+      }
+    },
+    {
+      "type": "reasoning",
+      "timestamp": "2026-02-05T18:08:22.000Z",
+      "data": {
+        "thought": "Found it. In handleReconnect() at line 71, a new WebSocket is assigned to this.ws immediately, but attachHandlers() on line 72 might fire before the 'close' event finishes propagating on the old socket. The old socket's close handler calls handleReconnect again, creating a second WebSocket that overwrites this.ws. The handlers from the first reconnect are now attached to a zombie socket. Classic race condition — need to guard against re-entrant reconnects.",
+        "category": "observation"
+      }
+    },
+    {
+      "type": "terminal_command",
+      "timestamp": "2026-02-05T18:10:45.000Z",
+      "data": {
+        "command": "git diff HEAD --stat",
+        "stdout": " src/transport/ws-consumer.ts | 0\n 0 files changed",
+        "stderr": "",
+        "exit_code": 0,
+        "cwd": "/Users/tyler/code/event-stream-processor"
+      }
+    },
+    {
+      "type": "code_edit",
+      "timestamp": "2026-02-05T18:12:38.000Z",
+      "data": {
+        "file_path": "src/transport/ws-consumer.ts",
+        "diff": "--- a/src/transport/ws-consumer.ts\n+++ b/src/transport/ws-consumer.ts\n@@ -23,6 +23,7 @@ export class WsConsumer {\n   private url: string;\n   private ws: WebSocket | null = null;\n   private retries = 0;\n+  private reconnecting = false;\n   private maxRetries: number;\n   private handlers: MessageHandler[] = [];\n",
+        "description": "Add reconnecting guard flag to WsConsumer class"
+      }
+    },
+    {
+      "type": "code_edit",
+      "timestamp": "2026-02-05T18:15:10.000Z",
+      "data": {
+        "file_path": "src/transport/ws-consumer.ts",
+        "diff": "--- a/src/transport/ws-consumer.ts\n+++ b/src/transport/ws-consumer.ts\n@@ -63,12 +63,20 @@\n   private async handleReconnect(): Promise<void> {\n+    if (this.reconnecting) {\n+      return; // already reconnecting, skip duplicate trigger\n+    }\n+    this.reconnecting = true;\n+\n     if (this.retries >= this.maxRetries) {\n       this.emit('maxRetriesReached');\n+      this.reconnecting = false;\n       return;\n     }\n \n     this.retries++;\n-    await this.delay(this.backoff(this.retries));\n-    this.ws = new WebSocket(this.url);\n-    this.attachHandlers();\n+    try {\n+      await this.delay(this.backoff(this.retries));\n+      if (this.ws) {\n+        this.ws.removeAllListeners();\n+        this.ws.terminate();\n+      }\n+      this.ws = new WebSocket(this.url);\n+      this.attachHandlers();\n+    } finally {\n+      this.reconnecting = false;\n+    }\n   }",
+        "description": "Guard handleReconnect against re-entrant calls and properly tear down old socket before creating new one"
+      }
+    },
+    {
+      "type": "code_edit",
+      "timestamp": "2026-02-05T18:20:54.000Z",
+      "data": {
+        "file_path": "src/transport/__tests__/ws-consumer.test.ts",
+        "diff": "--- a/src/transport/__tests__/ws-consumer.test.ts\n+++ b/src/transport/__tests__/ws-consumer.test.ts\n@@ -82,6 +82,26 @@\n+  it('does not create duplicate sockets on rapid close events', async () => {\n+    const consumer = new WsConsumer(TEST_URL);\n+    const connectSpy = vi.fn();\n+    consumer.on('connected', connectSpy);\n+\n+    await consumer.connect();\n+\n+    // Simulate two rapid close events (the race condition)\n+    mockServer.emit('close');\n+    mockServer.emit('close');\n+\n+    await vi.advanceTimersByTimeAsync(5000);\n+\n+    // Should only have reconnected once despite two close events\n+    expect(connectSpy).toHaveBeenCalledTimes(2); // initial + 1 reconnect\n+  });\n+\n+  it('cleans up old socket listeners on reconnect', async () => {\n+    const consumer = new WsConsumer(TEST_URL);\n+    await consumer.connect();\n+    const oldWs = (consumer as any).ws;\n+\n+    mockServer.emit('close');\n+    await vi.advanceTimersByTimeAsync(5000);\n+\n+    expect(oldWs.listenerCount('message')).toBe(0);\n+  });",
+        "description": "Add regression tests for the reconnect race condition"
+      }
+    },
+    {
+      "type": "code_edit",
+      "timestamp": "2026-02-05T18:26:18.000Z",
+      "data": {
+        "file_path": "src/transport/event-bridge.ts",
+        "diff": "--- a/src/transport/event-bridge.ts\n+++ b/src/transport/event-bridge.ts\n@@ -16,8 +16,10 @@\n   constructor(private consumer: WsConsumer, private store: EventStore) {\n-    consumer.onReconnect(() => this.resync());\n+    consumer.onReconnect(() => this.resync());\n+    consumer.on('connected', () => {\n+      this.logger.info('Consumer reconnected, verifying event continuity');\n+      this.verifySequenceGap();\n+    });\n   }",
+        "description": "Hook into reconnect event to verify no events were lost during the gap"
+      }
+    },
+    {
+      "type": "code_edit",
+      "timestamp": "2026-02-05T18:31:40.000Z",
+      "data": {
+        "file_path": "src/transport/event-bridge.ts",
+        "diff": "--- a/src/transport/event-bridge.ts\n+++ b/src/transport/event-bridge.ts\n@@ -45,6 +45,24 @@\n+  private async verifySequenceGap(): Promise<void> {\n+    const lastProcessed = await this.store.getLastSequence();\n+    const currentHead = await this.consumer.getHeadSequence();\n+\n+    if (currentHead - lastProcessed > 1) {\n+      this.logger.warn(\n+        `Sequence gap detected: processed=${lastProcessed} head=${currentHead}, replaying ${currentHead - lastProcessed - 1} missed events`\n+      );\n+      const missed = await this.consumer.fetchRange(lastProcessed + 1, currentHead);\n+      for (const event of missed) {\n+        await this.store.process(event);\n+      }\n+    }\n+  }",
+        "description": "Implement sequence gap detection and replay for events missed during disconnect"
+      }
+    },
+    {
+      "type": "terminal_command",
+      "timestamp": "2026-02-05T18:35:22.000Z",
+      "data": {
+        "command": "npm test -- --grep 'ws-consumer|event-bridge'",
+        "stdout": "PASS src/transport/__tests__/ws-consumer.test.ts\n  WsConsumer\n    ✓ connects and receives messages (38ms)\n    ✓ buffers messages during backpressure (15ms)\n    ✓ recovers after disconnect (62ms)\n    ✓ respects max retry attempts (8ms)\n    ✓ does not create duplicate sockets on rapid close events (31ms)\n    ✓ cleans up old socket listeners on reconnect (22ms)\n\nPASS src/transport/__tests__/event-bridge.test.ts\n  EventBridge\n    ✓ forwards events to store (12ms)\n    ✓ resyncs on reconnect (45ms)\n    ✓ detects and replays sequence gaps (78ms)\n\n  9 passed, 0 failed",
+        "stderr": "",
+        "exit_code": 0,
+        "cwd": "/Users/tyler/code/event-stream-processor"
+      }
+    },
+    {
+      "type": "reasoning",
+      "timestamp": "2026-02-05T18:38:05.000Z",
+      "data": {
+        "thought": "All tests pass including the new regression tests. The fix addresses the root cause (re-entrant reconnect creating zombie sockets) and I added a safety net in event-bridge to detect and replay any events that slip through during the reconnection window. The sequence gap verifier is a belt-and-suspenders approach — the guard flag prevents the race, but even if something unexpected happens at the transport layer, we'll catch and replay missed events.",
+        "category": "verification"
+      }
+    },
+    {
+      "type": "reasoning",
+      "timestamp": "2026-02-05T18:42:18.000Z",
+      "data": {
+        "thought": "Before opening the PR, let me check if there are any other callers of handleReconnect or places that manually assign to this.ws. Don't want to miss a secondary path that could bypass the guard.",
+        "category": "planning"
+      }
+    },
+    {
+      "type": "terminal_command",
+      "timestamp": "2026-02-05T18:44:50.000Z",
+      "data": {
+        "command": "grep -rn 'this\\.ws\\s*=' src/transport/ --include='*.ts' | grep -v test | grep -v node_modules",
+        "stdout": "src/transport/ws-consumer.ts:24:  private ws: WebSocket | null = null;\nsrc/transport/ws-consumer.ts:42:    this.ws = new WebSocket(this.url);\nsrc/transport/ws-consumer.ts:78:      this.ws = new WebSocket(this.url);",
+        "stderr": "",
+        "exit_code": 0,
+        "cwd": "/Users/tyler/code/event-stream-processor"
+      }
+    },
+    {
+      "type": "annotation",
+      "timestamp": "2026-02-05T18:46:30.000Z",
+      "data": {
+        "content": "Two assignment sites for this.ws: initial connect() at L42 and handleReconnect() at L78. Both are safe — connect() is only called once at startup, and handleReconnect() is now guarded. No other files touch the socket reference directly. Fix is complete and scoped correctly.",
+        "context": "final-review"
+      }
+    }
+  ],
+  "final_diff": "diff --git a/src/transport/ws-consumer.ts b/src/transport/ws-consumer.ts\nindex 8a3f1d2..c4e9b07 100644\n--- a/src/transport/ws-consumer.ts\n+++ b/src/transport/ws-consumer.ts\n@@ -23,6 +23,7 @@ export class WsConsumer {\n   private url: string;\n   private ws: WebSocket | null = null;\n   private retries = 0;\n+  private reconnecting = false;\n   private maxRetries: number;\n   private handlers: MessageHandler[] = [];\n \n@@ -63,12 +64,20 @@ export class WsConsumer {\n   private async handleReconnect(): Promise<void> {\n+    if (this.reconnecting) {\n+      return;\n+    }\n+    this.reconnecting = true;\n+\n     if (this.retries >= this.maxRetries) {\n       this.emit('maxRetriesReached');\n+      this.reconnecting = false;\n       return;\n     }\n \n     this.retries++;\n-    await this.delay(this.backoff(this.retries));\n-    this.ws = new WebSocket(this.url);\n-    this.attachHandlers();\n+    try {\n+      await this.delay(this.backoff(this.retries));\n+      if (this.ws) {\n+        this.ws.removeAllListeners();\n+        this.ws.terminate();\n+      }\n+      this.ws = new WebSocket(this.url);\n+      this.attachHandlers();\n+    } finally {\n+      this.reconnecting = false;\n+    }\n   }\ndiff --git a/src/transport/__tests__/ws-consumer.test.ts b/src/transport/__tests__/ws-consumer.test.ts\nindex 2b0a4f1..9c8e3d4 100644\n--- a/src/transport/__tests__/ws-consumer.test.ts\n+++ b/src/transport/__tests__/ws-consumer.test.ts\n@@ -82,6 +82,26 @@\n+  it('does not create duplicate sockets on rapid close events', async () => {\n+    const consumer = new WsConsumer(TEST_URL);\n+    const connectSpy = vi.fn();\n+    consumer.on('connected', connectSpy);\n+    await consumer.connect();\n+    mockServer.emit('close');\n+    mockServer.emit('close');\n+    await vi.advanceTimersByTimeAsync(5000);\n+    expect(connectSpy).toHaveBeenCalledTimes(2);\n+  });\n+\n+  it('cleans up old socket listeners on reconnect', async () => {\n+    const consumer = new WsConsumer(TEST_URL);\n+    await consumer.connect();\n+    const oldWs = (consumer as any).ws;\n+    mockServer.emit('close');\n+    await vi.advanceTimersByTimeAsync(5000);\n+    expect(oldWs.listenerCount('message')).toBe(0);\n+  });\ndiff --git a/src/transport/event-bridge.ts b/src/transport/event-bridge.ts\nindex f3a8c01..d7b2e09 100644\n--- a/src/transport/event-bridge.ts\n+++ b/src/transport/event-bridge.ts\n@@ -16,8 +16,10 @@\n   constructor(private consumer: WsConsumer, private store: EventStore) {\n-    consumer.onReconnect(() => this.resync());\n+    consumer.onReconnect(() => this.resync());\n+    consumer.on('connected', () => {\n+      this.logger.info('Consumer reconnected, verifying event continuity');\n+      this.verifySequenceGap();\n+    });\n   }\n@@ -45,6 +47,24 @@\n+  private async verifySequenceGap(): Promise<void> {\n+    const lastProcessed = await this.store.getLastSequence();\n+    const currentHead = await this.consumer.getHeadSequence();\n+    if (currentHead - lastProcessed > 1) {\n+      this.logger.warn(\n+        `Sequence gap detected: processed=${lastProcessed} head=${currentHead}, replaying ${currentHead - lastProcessed - 1} missed events`\n+      );\n+      const missed = await this.consumer.fetchRange(lastProcessed + 1, currentHead);\n+      for (const event of missed) {\n+        await this.store.process(event);\n+      }\n+    }\n+  }"
+}

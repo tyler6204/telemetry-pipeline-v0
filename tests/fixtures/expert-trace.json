@@ -1,0 +1,188 @@
+{
+  "trace": {
+    "developer_id": "dev-expert-01",
+    "repo_url": "https://github.com/acme-eng/api-gateway",
+    "pr_number": 512,
+    "issue_ref": "GH-507",
+    "branch": "fix/507-connection-pool-race-condition"
+  },
+  "events": [
+    {
+      "type": "reasoning",
+      "timestamp": "2026-02-04T14:00:12.000Z",
+      "data": {
+        "thought": "Issue GH-507 reports intermittent HTTP 504s under load, with logs showing 'pool exhausted: no available connections' even though pool max is 100. Working hypothesis: a checkout path is missing release() on error, so transient failures leak connections until the pool drains.",
+        "category": "hypothesis"
+      }
+    },
+    {
+      "type": "terminal_command",
+      "timestamp": "2026-02-04T14:03:45.000Z",
+      "data": {
+        "command": "rg -n \"acquire|release|withConnection\" src/db -g\"*.ts\"",
+        "stdout": "src/db/pool.ts:24:  async acquire(): Promise<Connection> {\nsrc/db/pool.ts:43:  release(conn: Connection): void {\nsrc/db/pool.ts:49:  async withConnection<T>(fn: (conn: Connection) => Promise<T>): Promise<T> {\nsrc/db/pool.ts:50:    const conn = await this.acquire();\nsrc/db/pool.ts:51:    const result = await fn(conn);\nsrc/db/pool.ts:52:    this.release(conn);\nsrc/db/query-runner.ts:8:    const conn = await this.pool.acquire();\nsrc/db/query-runner.ts:14:      this.pool.release(conn);\nsrc/db/query-runner.ts:18:      this.pool.release(conn);",
+        "stderr": "",
+        "exit_code": 0,
+        "cwd": "/Users/tyler/code/api-gateway"
+      }
+    },
+    {
+      "type": "reasoning",
+      "timestamp": "2026-02-04T14:06:30.000Z",
+      "data": {
+        "thought": "Root cause candidate confirmed in pool.ts: withConnection() releases only on success. If fn(conn) throws, release() is skipped and the connection stays in inUse forever. query-runner.ts already uses try/finally correctly, so leak appears localized to withConnection().",
+        "category": "observation"
+      }
+    },
+    {
+      "type": "terminal_command",
+      "timestamp": "2026-02-04T14:08:15.000Z",
+      "data": {
+        "command": "pnpm test -- --grep 'ConnectionPool'",
+        "stdout": "PASS src/db/__tests__/pool.test.ts\n  ConnectionPool\n    ✓ creates connections up to max (22ms)\n    ✓ queues requests when pool is full (45ms)\n    ✓ acquire returns connection when available (8ms)\n    ✓ release makes connection available again (11ms)\n    ✓ withConnection executes callback (14ms)\n\n  5 passed, 0 failed",
+        "stderr": "",
+        "exit_code": 0,
+        "cwd": "/Users/tyler/code/api-gateway"
+      }
+    },
+    {
+      "type": "annotation",
+      "timestamp": "2026-02-04T14:09:40.000Z",
+      "data": {
+        "content": "Baseline is green, but there is no error-path test for withConnection(). I will add a failing regression test first to prove the leak before changing pool.ts.",
+        "context": "test-plan"
+      }
+    },
+    {
+      "type": "code_edit",
+      "timestamp": "2026-02-04T14:12:50.000Z",
+      "data": {
+        "file_path": "src/db/__tests__/pool.test.ts",
+        "diff": "--- a/src/db/__tests__/pool.test.ts\n+++ b/src/db/__tests__/pool.test.ts\n@@ -58,6 +58,21 @@\n+  it('releases connection when withConnection callback throws', async () => {\n+    const pool = new ConnectionPool({ max: 1 });\n+\n+    await expect(\n+      pool.withConnection(async () => {\n+        throw new Error('query timeout');\n+      })\n+    ).rejects.toThrow('query timeout');\n+\n+    // This second call should complete quickly; if the first call leaked, it would block.\n+    await expect(\n+      pool.withConnection(async () => 'ok')\n+    ).resolves.toBe('ok');\n+  });",
+        "description": "Add regression test that demonstrates the leak in withConnection error path"
+      }
+    },
+    {
+      "type": "terminal_command",
+      "timestamp": "2026-02-04T14:14:30.000Z",
+      "data": {
+        "command": "pnpm test -- --grep 'releases connection when withConnection callback throws'",
+        "stdout": "FAIL src/db/__tests__/pool.test.ts\n  ConnectionPool\n    ✗ releases connection when withConnection callback throws (5009ms)\n      Error: Test timed out after 5000ms\n\n  0 passed, 1 failed",
+        "stderr": "",
+        "exit_code": 1,
+        "cwd": "/Users/tyler/code/api-gateway"
+      }
+    },
+    {
+      "type": "reasoning",
+      "timestamp": "2026-02-04T14:15:20.000Z",
+      "data": {
+        "thought": "Regression test fails exactly as expected: second withConnection call hangs because the first error path never released the only connection. Proceeding with minimal fix in pool.ts using try/finally.",
+        "category": "verification"
+      }
+    },
+    {
+      "type": "code_edit",
+      "timestamp": "2026-02-04T14:16:20.000Z",
+      "data": {
+        "file_path": "src/db/pool.ts",
+        "diff": "--- a/src/db/pool.ts\n+++ b/src/db/pool.ts\n@@ -49,8 +49,12 @@\n   async withConnection<T>(fn: (conn: Connection) => Promise<T>): Promise<T> {\n     const conn = await this.acquire();\n-    const result = await fn(conn);\n-    this.release(conn);\n-    return result;\n+    try {\n+      const result = await fn(conn);\n+      return result;\n+    } finally {\n+      this.release(conn);\n+    }\n   }",
+        "description": "Guarantee release() executes on both success and exception paths"
+      }
+    },
+    {
+      "type": "code_edit",
+      "timestamp": "2026-02-04T14:18:15.000Z",
+      "data": {
+        "file_path": "src/db/__tests__/pool.test.ts",
+        "diff": "--- a/src/db/__tests__/pool.test.ts\n+++ b/src/db/__tests__/pool.test.ts\n@@ -80,6 +80,18 @@\n+  it('propagates original callback error while still releasing', async () => {\n+    const pool = new ConnectionPool({ max: 1 });\n+\n+    await expect(\n+      pool.withConnection(async () => {\n+        throw new Error('deadlock detected');\n+      })\n+    ).rejects.toThrow('deadlock detected');\n+\n+    await expect(pool.withConnection(async () => 'healthy')).resolves.toBe('healthy');\n+  });",
+        "description": "Add explicit assertion that try/finally fix does not swallow callback errors"
+      }
+    },
+    {
+      "type": "terminal_command",
+      "timestamp": "2026-02-04T14:20:40.000Z",
+      "data": {
+        "command": "pnpm test -- --grep 'ConnectionPool'",
+        "stdout": "PASS src/db/__tests__/pool.test.ts\n  ConnectionPool\n    ✓ creates connections up to max (20ms)\n    ✓ queues requests when pool is full (42ms)\n    ✓ acquire returns connection when available (7ms)\n    ✓ release makes connection available again (9ms)\n    ✓ withConnection executes callback (12ms)\n    ✓ releases connection when withConnection callback throws (17ms)\n    ✓ propagates original callback error while still releasing (13ms)\n\n  7 passed, 0 failed",
+        "stderr": "",
+        "exit_code": 0,
+        "cwd": "/Users/tyler/code/api-gateway"
+      }
+    },
+    {
+      "type": "terminal_command",
+      "timestamp": "2026-02-04T14:22:55.000Z",
+      "data": {
+        "command": "pnpm test",
+        "stdout": "PASS src/db/__tests__/pool.test.ts (7 tests)\nPASS src/db/__tests__/query-runner.test.ts (4 tests)\nPASS src/handlers/__tests__/health.test.ts (3 tests)\nPASS src/handlers/__tests__/batch-insert.test.ts (6 tests)\nPASS src/middleware/__tests__/auth.test.ts (5 tests)\n\nTest Suites: 5 passed, 5 total\nTests:       25 passed, 25 total\nTime:        2.21s",
+        "stderr": "",
+        "exit_code": 0,
+        "cwd": "/Users/tyler/code/api-gateway"
+      }
+    },
+    {
+      "type": "terminal_command",
+      "timestamp": "2026-02-04T14:24:10.000Z",
+      "data": {
+        "command": "rg -n \"pool\\.acquire\\(|withConnection\\(\" src -g\"*.ts\" | rg -v \"__tests__|node_modules\"",
+        "stdout": "src/db/pool.ts:24:  async acquire(): Promise<Connection> {\nsrc/db/pool.ts:49:  async withConnection<T>(fn: (conn: Connection) => Promise<T> {\nsrc/db/query-runner.ts:8:    const conn = await this.pool.acquire();\nsrc/handlers/health.ts:15:    await pool.withConnection(async (conn) => {\nsrc/handlers/batch-insert.ts:22:    await pool.withConnection(async (conn) => {\nsrc/handlers/batch-insert.ts:41:    await pool.withConnection(async (conn) => {",
+        "stderr": "",
+        "exit_code": 0,
+        "cwd": "/Users/tyler/code/api-gateway"
+      }
+    },
+    {
+      "type": "reasoning",
+      "timestamp": "2026-02-04T14:25:15.000Z",
+      "data": {
+        "thought": "Only direct acquire() caller is query-runner.ts, and it already has try/finally on all paths. withConnection() is the shared wrapper used by health/batch handlers, so fixing it centrally addresses the leak without touching unrelated modules.",
+        "category": "observation"
+      }
+    },
+    {
+      "type": "annotation",
+      "timestamp": "2026-02-04T14:26:30.000Z",
+      "data": {
+        "content": "Scope decision: intentionally NOT adding a stale-connection reaper in this patch. Force-releasing in-use connections introduces ownership/lifecycle risk and expands blast radius. Hotfix stays focused on the proven defect (missing finally).",
+        "context": "scope-control"
+      }
+    },
+    {
+      "type": "annotation",
+      "timestamp": "2026-02-04T14:27:20.000Z",
+      "data": {
+        "content": "Root cause: withConnection() leaked checked-out connections whenever callback threw. Fix: wrap callback in try/finally to guarantee release. Validation: failing regression test reproduced pre-fix, then targeted + full suite passed post-fix.",
+        "context": "root-cause"
+      }
+    },
+    {
+      "type": "terminal_command",
+      "timestamp": "2026-02-04T14:28:05.000Z",
+      "data": {
+        "command": "git diff --stat",
+        "stdout": " src/db/pool.ts            |  6 ++++--\n src/db/__tests__/pool.test.ts | 28 ++++++++++++++++++++++++++++\n 2 files changed, 32 insertions(+), 2 deletions(-)",
+        "stderr": "",
+        "exit_code": 0,
+        "cwd": "/Users/tyler/code/api-gateway"
+      }
+    },
+    {
+      "type": "reasoning",
+      "timestamp": "2026-02-04T14:28:40.000Z",
+      "data": {
+        "thought": "Final patch is minimal and complete: one production change in pool.ts plus two regression tests focused on error handling behavior. No unrelated modules changed, and the scope stays tightly aligned to the reported defect.",
+        "category": "conclusion"
+      }
+    },
+    {
+      "type": "annotation",
+      "timestamp": "2026-02-04T14:29:25.000Z",
+      "data": {
+        "content": "Verified all acquire() call sites, confirmed diff scope is only pool.ts + pool.test.ts, and avoided lifecycle-risky defense-in-depth additions in this hotfix. Ready for review.",
+        "context": "final-review"
+      }
+    }
+  ],
+  "final_diff": "diff --git a/src/db/pool.ts b/src/db/pool.ts\nindex 4a2b1c3..9b0f4aa 100644\n--- a/src/db/pool.ts\n+++ b/src/db/pool.ts\n@@ -49,8 +49,12 @@ export class ConnectionPool {\n   async withConnection<T>(fn: (conn: Connection) => Promise<T>): Promise<T> {\n     const conn = await this.acquire();\n-    const result = await fn(conn);\n-    this.release(conn);\n-    return result;\n+    try {\n+      const result = await fn(conn);\n+      return result;\n+    } finally {\n+      this.release(conn);\n+    }\n   }\n }\ndiff --git a/src/db/__tests__/pool.test.ts b/src/db/__tests__/pool.test.ts\nindex 7c1d2e3..2f74ac9 100644\n--- a/src/db/__tests__/pool.test.ts\n+++ b/src/db/__tests__/pool.test.ts\n@@ -58,6 +58,34 @@ describe('ConnectionPool', () => {\n+  it('releases connection when withConnection callback throws', async () => {\n+    const pool = new ConnectionPool({ max: 1 });\n+\n+    await expect(\n+      pool.withConnection(async () => {\n+        throw new Error('query timeout');\n+      })\n+    ).rejects.toThrow('query timeout');\n+\n+    await expect(pool.withConnection(async () => 'ok')).resolves.toBe('ok');\n+  });\n+\n+  it('propagates original callback error while still releasing', async () => {\n+    const pool = new ConnectionPool({ max: 1 });\n+\n+    await expect(\n+      pool.withConnection(async () => {\n+        throw new Error('deadlock detected');\n+      })\n+    ).rejects.toThrow('deadlock detected');\n+\n+    await expect(pool.withConnection(async () => 'healthy')).resolves.toBe('healthy');\n+  });\n+\n   it('withConnection executes callback', async () => {\n     const pool = new ConnectionPool({ max: 2 });\n     const result = await pool.withConnection(async () => 'ok');"
+}
